@@ -1,0 +1,364 @@
+#pragma kernel ReInitActivators    // kernel 0
+#pragma kernel UpdateActivators  // kernel 1
+
+#pragma kernel InitFollowers    // kernel 2
+#pragma kernel ReInitFollowers    // kernel 2
+#pragma kernel UpdateFollowers  // kernel 3
+
+#pragma kernel ReInitMagnets     // kernel 4
+#pragma kernel UpdateMagnets    // kernel 5
+
+#include "PerlinNoise/noiseSimplex.cginc"
+#include "UnityCG.cginc"
+
+// PATH -----------------------------------------------------------------------------
+float pathLength;
+int localPointsCount;
+
+shared RWStructuredBuffer<float3> localPointsBuffer;
+shared RWStructuredBuffer<float3> localNormalsBuffer;
+shared RWStructuredBuffer<float3> localTangentsBuffer;
+shared RWStructuredBuffer<float> localTimesBuffer;
+
+struct TimeOnPathData
+{
+	int previousIndex;
+	int nextIndex;
+	float percentBetweenIndices;
+};
+
+// INSTANCE -----------------------------------------------------------------------
+int followersCount;
+
+// FOLLOWER ------------------------------------------------------------------------
+float followerSpeed = 1.0;
+#define FOLLOWER_NOISE_FREQUENCY 0.5;
+#define FOLLOWER_NOISE_AMPLITUDE 1.0;
+
+float followerNoiseFrequency;
+float followerNoiseAmplitude;
+
+struct ResultFollower
+{
+	float3 position;
+	float3 offsetPosition;
+	float4 rotation;
+};
+
+shared RWStructuredBuffer<ResultFollower> followerTransformsBuffer; // followers positions
+shared RWStructuredBuffer<float> followerInitDistancesBuffer; // followers positions
+shared RWStructuredBuffer<float> followerCurrentDistancesBuffer; // followers positions
+
+//OFFSET -----------------------------------------------------------------------------
+#define OFFSET_NOISE_FREQUENCY 0.5;
+#define OFFSET_NOISE_AMPLITUDE 0.5;
+
+float offsetNoiseFrequency;
+float offsetNoiseAmplitude;
+
+// MAGNET -----------------------------------------------------------------------------
+shared RWStructuredBuffer<float3> magnetInitPositionsBuffer; // magnets result positions
+shared RWStructuredBuffer<float3> magnetCurrentPositionsBuffer; // magnets result positions
+
+float3 updatedMagnetPosition;
+
+// COMMON ------------------------------------------------------------------------------
+float activationSpeed;
+int updatedIndex;
+shared RWStructuredBuffer<double> activatorsBuffer; // magnets positions
+
+// DEFAULTS
+float4 QUATERNION_IDENTITY = float4(0, 0, 0, 1);
+float3 POSITION_DEFAULT = float3(0, 0, 0);
+
+// SIGNATURS OF FUNCTIONS -----------------------------------------------------------------------------
+void UpdataActivator(int index);
+void PlaceFollower(int index);
+void PlaceOffset(int index);
+float3 GetPointAtDistance(float dist);
+float GetNoiseAtDistance(float dst, float frequency = 1, float amplitude = 1);
+float3 GetPointAtTime(float t);
+float3 GetPoint(int index);
+TimeOnPathData CalculatePercentOnPathData(float t);
+float invLerp(float a, float b, float t);
+
+float4 GetRotationAtDistance (float dst);
+float4 GetRotation (float t); 
+float4 LookAt(float3 forward, float3 up);
+float Remap(float value, float low1, float high1, float low2, float high2);
+
+// -----------------------------------------------------------------------------------------
+
+
+[numthreads(1,1,1)]
+void ReInitActivators (uint3 id : SV_DispatchThreadID)
+{
+	activatorsBuffer[updatedIndex] = 0.0; // reset activator at PathControllerGPU.SetFreeMagnet
+}
+
+
+[numthreads(24,1,1)]
+void UpdateActivators (uint3 id : SV_DispatchThreadID)
+{
+	float speed = unity_DeltaTime.x * activationSpeed;  // unity_DeltaTime.x = Time.deltaTime
+	
+	if(int(id.x) == updatedIndex || activatorsBuffer[id.x] > 0.0) // if already in grow state or triggered by index
+	{
+		float activator = activatorsBuffer[id.x];
+		activator += speed;
+		activator = clamp(0.0, 1.0, activator);
+		activatorsBuffer[id.x] = activator;
+	}
+}
+
+
+[numthreads(24,1,1)]
+void InitFollowers (uint3 id : SV_DispatchThreadID)
+{
+	float distanceBetweenInstances = pathLength / (float)followersCount;
+
+	followerInitDistancesBuffer[id.x] = id.x * distanceBetweenInstances + 0.001; // 0.001 - NaN Error Fix
+
+	float freq = followerNoiseFrequency;
+	float ampl = followerNoiseAmplitude;
+	float noise = GetNoiseAtDistance(followerInitDistancesBuffer[id.x], freq, ampl);
+	
+	followerCurrentDistancesBuffer[id.x] = followerInitDistancesBuffer[id.x] + noise;
+	
+	PlaceFollower(id.x);
+	PlaceOffset(id.x);
+}
+
+
+[numthreads(1,1,1)]
+void ReInitFollowers (uint3 id : SV_DispatchThreadID)
+{
+	followerInitDistancesBuffer[updatedIndex] = followerCurrentDistancesBuffer[updatedIndex];
+}
+
+
+[numthreads(24,1,1)]
+void UpdateFollowers (uint3 id : SV_DispatchThreadID)
+{
+	float speed = unity_DeltaTime.x * followerSpeed;
+	 
+	float multiplier = activatorsBuffer[id.x];
+	float multiplier_pow = pow(multiplier, 2.0);
+	multiplier_pow = clamp(0.0, 1.0, multiplier_pow);
+
+	float distanceInit = followerInitDistancesBuffer[id.x];
+	float distanceCurr = followerCurrentDistancesBuffer[id.x] + speed * multiplier_pow;
+	float distanceBlend = lerp(distanceInit, distanceCurr, multiplier_pow);
+	float distance_looped = fmod(distanceBlend, pathLength);
+	followerCurrentDistancesBuffer[id.x] = distance_looped;
+	 
+	 
+	 PlaceFollower(id.x);
+	 PlaceOffset(id.x);
+}
+
+
+[numthreads(1,1,1)] // [numthreads(24,1,1)] - при вызове kernel  InitMagnet  возникает ошибка "race condition error". Т.к. 8 тредов перезаписывают буфер по одному и тому же индексу. Здесь достаточен 1 тред 
+void ReInitMagnets(uint3 id : SV_DispatchThreadID)
+{
+	magnetInitPositionsBuffer[updatedIndex] = updatedMagnetPosition;
+}
+
+
+[numthreads(24,1,1)]
+void UpdateMagnets(uint3 id : SV_DispatchThreadID)
+{
+	double multiplier = 1.0 - activatorsBuffer[id.x];
+	double multiplier_smooth = smoothstep(0.0, 1.0, multiplier);
+	multiplier_smooth = clamp(0.0, 1.0, multiplier_smooth);
+	magnetCurrentPositionsBuffer[id.x] = magnetInitPositionsBuffer[id.x] * multiplier_smooth;
+}
+
+
+// FOLLOWER SET POSITION
+// -----------------------------------------------------------------------------------------
+void PlaceFollower(int index)
+{
+	float currentDistance = followerCurrentDistancesBuffer[index];
+	float3 pos = GetPointAtDistance(currentDistance);
+	float4 rot = GetRotationAtDistance(currentDistance);
+		
+	followerTransformsBuffer[index].position = pos;
+	followerTransformsBuffer[index].rotation = rot;
+}
+
+
+void PlaceOffset(int index)
+{
+	float currentDistance = followerCurrentDistancesBuffer[index];
+	float freq = offsetNoiseFrequency;
+	float ampl = offsetNoiseAmplitude;
+	float noise = GetNoiseAtDistance(currentDistance, freq, ampl);
+	float3 posOffset = float3(noise, noise, 0);
+	
+	followerTransformsBuffer[index].offsetPosition = posOffset;
+}
+
+
+float3 GetPointAtDistance(float dst)
+{
+	float t = dst / pathLength;
+	return GetPointAtTime(t);
+}
+
+
+float GetNoiseAtDistance(float dst, float frequency, float amplitude)
+{
+	float3 pos = GetPointAtDistance(dst);
+	float noise =  snoise(pos * frequency);
+	noise = Remap(noise, 0, 1, -amplitude, amplitude);
+	return noise;
+}
+
+
+float3 GetPointAtTime(float t)
+{
+	TimeOnPathData data = CalculatePercentOnPathData(t);
+	return lerp(GetPoint(data.previousIndex), GetPoint(data.nextIndex), data.percentBetweenIndices);
+}
+
+
+float3 GetPoint(int index)
+{
+	return localPointsBuffer[index];
+}
+
+
+TimeOnPathData CalculatePercentOnPathData(float t)
+{
+	if (t < 0)
+	{
+		t += ceil(abs(t));
+	}
+
+	t %= 1;
+
+	uint prevIndex = 0;
+	uint nextIndex = localPointsCount - 1;
+	int i = round(t * (localPointsCount - 1));
+	
+	while (true)
+	{
+		if (t <= localTimesBuffer[i])
+		{
+			nextIndex = i;
+		}
+		else
+		{
+			prevIndex = i;
+		}
+
+		i = (nextIndex + prevIndex) / 2;
+
+		if (nextIndex - prevIndex <= 1)
+		{
+			break;
+		}
+	}
+
+	float abPercent = invLerp(localTimesBuffer[prevIndex], localTimesBuffer[nextIndex], t);
+ 		
+	TimeOnPathData data;
+	
+	data.previousIndex = prevIndex;
+	data.nextIndex = nextIndex;
+	data.percentBetweenIndices = abPercent;
+
+	return data;
+}
+
+
+float invLerp(float a, float b, float t)
+{
+	return(t - a) / (b - a);
+}
+
+
+// // FOLLOWER SET ROTATION
+// //-----------------------------------------------------------------------------------------
+float4 GetRotationAtDistance (float dst) 
+{
+	float t = dst / pathLength;
+	return GetRotation (t);
+}
+
+
+float4 GetRotation (float t) 
+{
+	TimeOnPathData data = CalculatePercentOnPathData(t);
+	float3 direction = lerp(localTangentsBuffer[data.previousIndex], localTangentsBuffer[data.nextIndex], data.percentBetweenIndices);
+	float3 normal = lerp(localNormalsBuffer[data.previousIndex], localNormalsBuffer[data.nextIndex], data.percentBetweenIndices);
+	return LookAt(direction, normal);
+}
+
+
+float4 LookAt(float3 forward, float3 up)
+{
+	float3 right = normalize(cross(forward, up));
+	up = normalize(cross(forward, right));
+
+	float m00 = right.x;
+	float m01 = right.y;
+	float m02 = right.z;
+	float m10 = up.x;
+	float m11 = up.y;
+	float m12 = up.z;
+	float m20 = forward.x;
+	float m21 = forward.y;
+	float m22 = forward.z;
+
+	float num8 = (m00 + m11) + m22;
+	float4 q = QUATERNION_IDENTITY;
+	if (num8 > 0.0)
+	{
+		float num = sqrt(num8 + 1.0);
+		q.w = num * 0.5;
+		num = 0.5 / num;
+		q.x = (m12 - m21) * num;
+		q.y = (m20 - m02) * num;
+		q.z = (m01 - m10) * num;
+		return q;
+	}
+
+	if ((m00 >= m11) && (m00 >= m22))
+	{
+		float num7 = sqrt(((1.0 + m00) - m11) - m22);
+		float num4 = 0.5 / num7;
+		q.x = 0.5 * num7;
+		q.y = (m01 + m10) * num4;
+		q.z = (m02 + m20) * num4;
+		q.w = (m12 - m21) * num4;
+		return q;
+	}
+
+	if (m11 > m22)
+	{
+		float num6 = sqrt(((1.0 + m11) - m00) - m22);
+		float num3 = 0.5 / num6;
+		q.x = (m10 + m01) * num3;
+		q.y = 0.5 * num6;
+		q.z = (m21 + m12) * num3;
+		q.w = (m20 - m02) * num3;
+		return q;
+	}
+
+	float num5 = sqrt(((1.0 + m22) - m00) - m11);
+	float num2 = 0.5 / num5;
+	q.x = (m20 + m02) * num2;
+	q.y = (m21 + m12) * num2;
+	q.z = 0.5 * num5;
+	q.w = (m01 - m10) * num2;
+	return q;
+}
+
+float Remap(float value, float low1, float high1, float low2, float high2)
+{
+	return low2 + (value - low1) * (high2 - low2) / (high1 - low1);
+}
+
+
